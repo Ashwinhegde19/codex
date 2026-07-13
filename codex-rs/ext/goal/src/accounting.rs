@@ -330,6 +330,7 @@ pub(crate) fn goal_token_delta_for_usage(usage: &TokenUsage) -> i64 {
         .input_tokens
         .saturating_sub(usage.cached_input_tokens)
         .saturating_add(usage.output_tokens.max(0))
+        .saturating_add(usage.reasoning_output_tokens.max(0))
 }
 
 impl Default for GoalAccountingInner {
@@ -435,5 +436,35 @@ fn should_clear_active_goal(
         | ThreadGoalStatus::Blocked
         | ThreadGoalStatus::UsageLimited
         | ThreadGoalStatus::Complete => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::goal_token_delta_for_usage;
+    use codex_protocol::protocol::TokenUsage;
+
+    fn usage(input: i64, cached: i64, output: i64, reasoning: i64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            output_tokens: output,
+            reasoning_output_tokens: reasoning,
+            total_tokens: input + cached + output + reasoning,
+        }
+    }
+
+    #[test]
+    fn test_delta_counts_reasoning_output_tokens() {
+        // 10 input with 4 cached => 6 billable input, plus 5 output and 7
+        // reasoning tokens. Reasoning tokens are real spend and must be counted.
+        let usage = usage(10, 4, 5, 7);
+        assert_eq!(goal_token_delta_for_usage(&usage), 6 + 5 + 7);
+    }
+
+    #[test]
+    fn test_delta_without_reasoning_is_unchanged() {
+        let usage = usage(10, 4, 5, 0);
+        assert_eq!(goal_token_delta_for_usage(&usage), 6 + 5);
     }
 }
