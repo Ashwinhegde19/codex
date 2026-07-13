@@ -26,19 +26,37 @@ pub(crate) fn seek_sequence(
     if pattern.len() > lines.len() {
         return None;
     }
-    let search_start = if eof && lines.len() >= pattern.len() {
-        lines.len() - pattern.len()
-    } else {
-        start
-    };
+    let max = lines.len() - pattern.len();
+    if eof {
+        // Anchor the search at the end of the file first (so patches meant to
+        // modify file endings are applied there), then fall back to searching
+        // from `start` if the lines are not unique to the file ending (for
+        // example when a repeated code block also appears earlier in the file).
+        let eof_pos = max;
+        if let Some(idx) = seek_in_range(lines, pattern, eof_pos, eof_pos) {
+            return Some(idx);
+        }
+        return seek_in_range(lines, pattern, start, eof_pos.saturating_sub(1));
+    }
+    seek_in_range(lines, pattern, start, max)
+}
+
+/// Search for `pattern` within `lines` over the inclusive index range `[lo, hi]`,
+/// attempting matches with decreasing strictness: exact, then ignoring trailing
+/// whitespace, then leading/trailing whitespace, then normalised Unicode
+/// punctuation. Returns the starting index of the match or `None`.
+fn seek_in_range(lines: &[String], pattern: &[String], lo: usize, hi: usize) -> Option<usize> {
+    if lo > hi {
+        return None;
+    }
     // Exact match first.
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
+    for i in lo..=hi {
         if lines[i..i + pattern.len()] == *pattern {
             return Some(i);
         }
     }
     // Then rstrip match.
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
+    for i in lo..=hi {
         let mut ok = true;
         for (p_idx, pat) in pattern.iter().enumerate() {
             if lines[i + p_idx].trim_end() != pat.trim_end() {
@@ -51,7 +69,7 @@ pub(crate) fn seek_sequence(
         }
     }
     // Finally, trim both sides to allow more lenience.
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
+    for i in lo..=hi {
         let mut ok = true;
         for (p_idx, pat) in pattern.iter().enumerate() {
             if lines[i + p_idx].trim() != pat.trim() {
@@ -72,28 +90,7 @@ pub(crate) fn seek_sequence(
     // fuzzy behaviour of `git apply` which ignores minor byte-level
     // differences when locating context lines.
     // ------------------------------------------------------------------
-
-    fn normalise(s: &str) -> String {
-        s.trim()
-            .chars()
-            .map(|c| match c {
-                // Various dash / hyphen code-points → ASCII '-'
-                '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-                | '\u{2212}' => '-',
-                // Fancy single quotes → '\''
-                '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-                // Fancy double quotes → '"'
-                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-                // Non-breaking space and other odd spaces → normal space
-                '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
-                | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
-                | '\u{3000}' => ' ',
-                other => other,
-            })
-            .collect::<String>()
-    }
-
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
+    for i in lo..=hi {
         let mut ok = true;
         for (p_idx, pat) in pattern.iter().enumerate() {
             if normalise(&lines[i + p_idx]) != normalise(pat) {
@@ -107,6 +104,26 @@ pub(crate) fn seek_sequence(
     }
 
     None
+}
+
+fn normalise(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| match c {
+            // Various dash / hyphen code-points → ASCII '-'
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            // Fancy single quotes → '\''
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            // Fancy double quotes → '"'
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            // Non-breaking space and other odd spaces → normal space
+            '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
+            | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
+            | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect::<String>()
 }
 
 #[cfg(test)]
@@ -158,6 +175,20 @@ mod tests {
         assert_eq!(
             seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ false),
             None
+        );
+    }
+
+    #[test]
+    fn test_eof_fallback_searches_from_start() {
+        // The file does not end with the pattern, but the pattern appears
+        // earlier. With `eof` set the exact end-of-file position will not
+        // match, so the documented fallback to searching from `start` must
+        // locate it instead of failing.
+        let lines = to_vec(&["a", "b", "x", "y"]);
+        let pattern = to_vec(&["a", "b"]);
+        assert_eq!(
+            seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ true),
+            Some(0)
         );
     }
 }
